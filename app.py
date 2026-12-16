@@ -11,6 +11,14 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
 client = Client(API_KEY, API_SECRET)
 
+def cancel_orders_by_trade_id(symbol, trade_id):
+    """Yalnızca belirtilen trade_id'ye ait açık emirleri iptal eder, diğer işlemlere dokunmaz."""
+    open_orders = client.futures_get_open_orders(symbol=symbol)
+    for order in open_orders:
+        c_id = order.get('clientOrderId', '')
+        if c_id.endswith(f"_{trade_id}"):
+            client.futures_cancel_order(symbol=symbol, orderId=order['orderId'])
+
 @app.route('/', methods=['GET'])
 def home():
     return "Bot Aktif ve Calisiyor!", 200
@@ -23,14 +31,13 @@ def webhook():
 
     symbol = data.get('symbol', 'BTCUSDC')
     action = data.get('action', 'ENTRY')
+    trade_id = data.get('tradeId', '')
 
     try:
-        if action == 'CANCEL_LIMIT':
-            open_orders = client.futures_get_open_orders(symbol=symbol)
-            for order in open_orders:
-                if order['type'] == 'LIMIT':
-                    client.futures_cancel_order(symbol=symbol, orderId=order['orderId'])
-            return jsonify({"status": "success", "message": "Bekleyen limit emirleri iptal edildi"})
+        # İşlem TP/SL olduğunda veya limit süresi dolduğunda SADECE o işlemin eşini iptal et
+        if action == 'CANCEL_PAIR' and trade_id:
+            cancel_orders_by_trade_id(symbol, trade_id)
+            return jsonify({"status": "success", "message": f"{trade_id} emirleri iptal edildi"})
 
         side = data['side']
         pos_side = data['posSide']
@@ -40,7 +47,7 @@ def webhook():
         tp_price = float(data['tp'])
         exit_side = SIDE_SELL if side == 'BUY' else SIDE_BUY
 
-        # 1. MAKER (LIMIT) GIRIS EMRI
+        # 1. MAKER (LIMIT) GİRİŞ EMRİ (Özel ID ile)
         client.futures_create_order(
             symbol=symbol,
             side=side,
@@ -48,30 +55,33 @@ def webhook():
             type=FUTURE_ORDER_TYPE_LIMIT,
             timeInForce='GTX',
             quantity=qty,
-            price=price
+            price=price,
+            newClientOrderId=f"IN_{trade_id}"
         )
 
-        # 2. BAGIMSIZ STOP LOSS
+        # 2. BU İŞLEME ÖZEL STOP LOSS (Özel ID ile)
         client.futures_create_order(
             symbol=symbol,
             side=exit_side,
             positionSide=pos_side,
             type=FUTURE_ORDER_TYPE_STOP_MARKET,
             stopPrice=sl_price,
-            quantity=qty
+            quantity=qty,
+            newClientOrderId=f"SL_{trade_id}"
         )
 
-        # 3. BAGIMSIZ TAKE PROFIT
+        # 3. BU İŞLEME ÖZEL TAKE PROFIT (Özel ID ile)
         client.futures_create_order(
             symbol=symbol,
             side=exit_side,
             positionSide=pos_side,
             type=FUTURE_ORDER_TYPE_TAKE_PROFIT_MARKET,
             stopPrice=tp_price,
-            quantity=qty
+            quantity=qty,
+            newClientOrderId=f"TP_{trade_id}"
         )
 
-        return jsonify({"status": "success", "message": f"{pos_side} islemi acildi"})
+        return jsonify({"status": "success", "message": f"{trade_id} islemi acildi"})
 
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 400
