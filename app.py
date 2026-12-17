@@ -18,7 +18,6 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 BASE_URL = "https://fapi." + "binance" + ".com"
 
 def binance_request(method, endpoint, params=None):
-    """python-binance kutuphanesi olmadan dogrudan Vadeli Islemler API'sine imzali istek atar."""
     if params is None:
         params = {}
     params['timestamp'] = int(time.time() * 1000)
@@ -43,8 +42,6 @@ def binance_request(method, endpoint, params=None):
     return data
 
 def cancel_orders_by_trade_id(symbol, trade_id):
-    """Yalnizca belirtilen trade_id'ye ait acik emirleri (hem standart hem Algo/Kosullu) iptal eder."""
-    # 1. Standart emirleri dogrudan origClientOrderId ile iptal et (OpenOrders sorgusu atmadan, 0 weight!)
     for prefix in ["IN_", "SL_", "TP_"]:
         c_id = f"{prefix}{trade_id}"
         try:
@@ -53,7 +50,6 @@ def cancel_orders_by_trade_id(symbol, trade_id):
         except Exception:
             pass
 
-    # 2. Kosullu / Algo emirleri dogrudan clientAlgoId ile iptal et
     for prefix in ["SL_", "TP_"]:
         c_id = f"{prefix}{trade_id}"
         try:
@@ -62,21 +58,39 @@ def cancel_orders_by_trade_id(symbol, trade_id):
         except Exception:
             pass
 
+def clean_orphan_orders():
+    """Pozisyon kapandiktan sonra acikta kalan sahipsiz SL/TP emirlerini temizler."""
+    try:
+        positions = binance_request("GET", "/fapi/v2/positionRisk")
+        active_symbols = set()
+        for p in positions:
+            if float(p.get("positionAmt", 0)) != 0:
+                active_symbols.add(p["symbol"])
+
+        open_orders = binance_request("GET", "/fapi/v1/openOrders")
+        for o in open_orders:
+            sym = o["symbol"]
+            c_id = o.get("clientOrderId", "")
+            # Eger o coin'de acik pozisyon yoksa ama SL_ veya TP_ emri duruyorsa sil
+            if sym not in active_symbols and (c_id.startswith("SL_") or c_id.startswith("TP_")):
+                binance_request("DELETE", "/fapi/v1/order", {"symbol": sym, "orderId": o["orderId"]})
+                print(f"YETIM EMIR TEMIZLENDI: {sym} - {c_id}", flush=True)
+    except Exception as e:
+        print(f"TEMIZLIK KONTROL HATASI: {str(e)}", flush=True)
+
 def start_futures_user_stream():
-    """Sifir API limiti harcayarak Binance WebSocket uzerinden emir gerceklesmelerini dinler."""
-    time.sleep(5)  # Sunucu portunun acilmasini bekle
+    time.sleep(5)
     while True:
         try:
             headers = {"X-MBX-APIKEY": API_KEY}
             res = requests.post(f"{BASE_URL}/fapi/v1/listenKey", headers=headers, timeout=10).json()
             listen_key = res.get("listenKey")
             if not listen_key:
-                print(f"LISTEN KEY ALINAMADI: {res}", flush=True)
                 time.sleep(60)
                 continue
 
             ws_url = "wss://fstream." + "binance" + ".com/ws/" + listen_key
-            print("WEBSOCKET BASARIYLA BAGLANDI VE DINLIYOR...", flush=True)
+            print("WEBSOCKET BAGLANDI VE DINLIYOR...", flush=True)
 
             def on_message(ws, message):
                 data = json.loads(message)
@@ -89,7 +103,6 @@ def start_futures_user_stream():
                     symbol = order_info.get('s', 'BTCUSDC')
                     if status == 'FILLED' and (c_id.startswith("SL_") or c_id.startswith("TP_")):
                         trade_id = c_id.split("_", 1)[1]
-                        print(f"TETIKLENDI (ORDER): {c_id} -> Esi siliniyor...", flush=True)
                         cancel_orders_by_trade_id(symbol, trade_id)
 
                 elif event_type == 'ALGO_UPDATE':
@@ -99,7 +112,6 @@ def start_futures_user_stream():
                     symbol = order_info.get('s', 'BTCUSDC')
                     if status in ['TRIGGERED', 'FILLED', 'FINISHED'] and (c_id.startswith("SL_") or c_id.startswith("TP_")):
                         trade_id = c_id.split("_", 1)[1]
-                        print(f"TETIKLENDI (ALGO): {c_id} -> Esi siliniyor...", flush=True)
                         cancel_orders_by_trade_id(symbol, trade_id)
 
             def keep_alive():
@@ -113,14 +125,15 @@ def start_futures_user_stream():
             threading.Thread(target=keep_alive, daemon=True).start()
             ws = websocket.WebSocketApp(ws_url, on_message=on_message)
             ws.run_forever()
-        except Exception as e:
-            print(f"WS BAGLANTI HATASI: {str(e)}", flush=True)
+        except Exception:
             time.sleep(30)
 
 threading.Thread(target=start_futures_user_stream, daemon=True).start()
 
 @app.route('/', methods=['GET'])
 def home():
+    # UptimeRobot her ping attiginda acikta kalan yetim emirleri de kontrol edip siler
+    threading.Thread(target=clean_orphan_orders, daemon=True).start()
     return "Bot Aktif ve Calisiyor!", 200
 
 @app.route('/webhook', methods=['POST'])
@@ -160,7 +173,7 @@ def webhook():
             "newClientOrderId": f"IN_{trade_id}"
         })
 
-        # 2. BU ISLEME OZEL STOP LOSS
+        # 2. BU ISLEME OZEL STOP LOSS (Sadece mevcut pozisyonu kapatir)
         binance_request("POST", "/fapi/v1/order", {
             "symbol": symbol,
             "side": exit_side,
@@ -168,10 +181,11 @@ def webhook():
             "type": "STOP_MARKET",
             "stopPrice": sl_price,
             "quantity": qty,
+            "closePosition": "false",
             "newClientOrderId": f"SL_{trade_id}"
         })
 
-        # 3. BU ISLEME OZEL TAKE PROFIT
+        # 3. BU ISLEME OZEL TAKE PROFIT (Sadece mevcut pozisyonu kapatir)
         binance_request("POST", "/fapi/v1/order", {
             "symbol": symbol,
             "side": exit_side,
@@ -179,6 +193,7 @@ def webhook():
             "type": "TAKE_PROFIT_MARKET",
             "stopPrice": tp_price,
             "quantity": qty,
+            "closePosition": "false",
             "newClientOrderId": f"TP_{trade_id}"
         })
 
