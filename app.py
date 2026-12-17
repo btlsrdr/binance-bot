@@ -33,7 +33,7 @@ def start_futures_user_stream():
     while True:
         try:
             listen_key = client.futures_stream_get_listen_key()
-            ws_url = f"wss://https://binance.com{listen_key}"
+            ws_url = "wss://https://binance.com" + listen_key
 
             def on_message(ws, message):
                 data = json.loads(message)
