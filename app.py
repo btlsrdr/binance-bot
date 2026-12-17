@@ -1,4 +1,6 @@
 import os
+import time
+import threading
 from flask import Flask, request, jsonify
 from binance.client import Client
 from binance.enums import *
@@ -12,29 +14,48 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 client = Client(API_KEY, API_SECRET)
 
 def cancel_orders_by_trade_id(symbol, trade_id):
-    """Yalnizca belirtilen trade_id'ye ait acik emirleri iptal eder, diger islemlere dokunmaz."""
-    open_orders = client.futures_get_open_orders(symbol=symbol)
-    for order in open_orders:
-        c_id = order.get('clientOrderId', '')
-        if c_id.endswith(f"_{trade_id}"):
-            client.futures_cancel_order(symbol=symbol, orderId=order['orderId'])
-
-def sync_and_clean_orphans(symbol="BTCUSDC"):
-    """Binance'te acik pozisyon yoksa sahipsiz kalan tum SL/TP emirlerini temizler."""
+    """Yalnizca belirtilen trade_id'ye ait acik emirleri iptal eder."""
     try:
-        positions = client.futures_position_information(symbol=symbol)
-        has_active_pos = any(float(p['positionAmt']) != 0 for p in positions)
-        if not has_active_pos:
+        open_orders = client.futures_get_open_orders(symbol=symbol)
+        for order in open_orders:
+            c_id = order.get('clientOrderId', '')
+            if c_id.endswith(f"_{trade_id}"):
+                client.futures_cancel_order(symbol=symbol, orderId=order['orderId'])
+                print(f"OTOMATIK TEMIZLENDI: {c_id}", flush=True)
+    except Exception as e:
+        print(f"IPTAL HATASI: {str(e)}", flush=True)
+
+def watch_and_clean_orders():
+    """Arka planda her 5 saniyede bir Binance emirlerini kontrol eder.
+    Bir islemin SL'si tetiklendiyse TP'sini, TP'si tetiklendiyse SL'sini aninda siler."""
+    symbol = "BTCUSDC"
+    while True:
+        try:
             open_orders = client.futures_get_open_orders(symbol=symbol)
+            # Acik SL ve TP emirlerini trade_id'ye gore grupla
+            trade_orders = {}
             for order in open_orders:
-                if order['type'] in ['STOP_MARKET', 'TAKE_PROFIT_MARKET', 'STOP', 'TAKE_PROFIT']:
-                    client.futures_cancel_order(symbol=symbol, orderId=order['orderId'])
-    except Exception:
-        pass
+                c_id = order.get('clientOrderId', '')
+                if c_id.startswith("SL_") or c_id.startswith("TP_"):
+                    t_id = c_id.split("_", 1)[1]
+                    trade_orders.setdefault(t_id, []).append(c_id)
+            
+            # Eger bir isleme ait SL ve TP'den biri tetiklenip listeden dustuyse (sadece 1 tanesi kaldiysa)
+            # ve giris emri (IN_) artik acik degilse, kalan diger emri aninda iptal et
+            open_cids = {o.get('clientOrderId', '') for o in open_orders}
+            for t_id, orders_list in trade_orders.items():
+                if len(orders_list) == 1 and f"IN_{t_id}" not in open_cids:
+                    cancel_orders_by_trade_id(symbol, t_id)
+                    
+        except Exception:
+            pass
+        time.sleep(5)
+
+# Arka plan bekcisini baslat
+threading.Thread(target=watch_and_clean_orders, daemon=True).start()
 
 @app.route('/', methods=['GET'])
 def home():
-    sync_and_clean_orphans("BTCUSDC")
     return "Bot Aktif ve Calisiyor!", 200
 
 @app.route('/webhook', methods=['POST'])
@@ -43,7 +64,6 @@ def webhook():
     print("GELEN SINYAL:", data, flush=True)
     
     if not data or data.get('secret') != WEBHOOK_SECRET:
-        print("HATA: Sifre uyusmuyor!", flush=True)
         return jsonify({"status": "error", "message": "Yetkisiz erisim"}), 403
 
     symbol = data.get('symbol', 'BTCUSDC')
@@ -53,11 +73,7 @@ def webhook():
     try:
         if action == 'CANCEL_PAIR' and trade_id:
             cancel_orders_by_trade_id(symbol, trade_id)
-            sync_and_clean_orphans(symbol)
-            print(f"IPTAL EDILDI: {trade_id}", flush=True)
             return jsonify({"status": "success", "message": f"{trade_id} emirleri iptal edildi"})
-
-        sync_and_clean_orphans(symbol)
 
         side = data['side']
         pos_side = data['posSide']
@@ -67,7 +83,7 @@ def webhook():
         tp_price = float(data['tp'])
         exit_side = SIDE_SELL if side == 'BUY' else SIDE_BUY
 
-        # 1. LIMIT GIRIS EMRI (GTC: Fiyat uygunsa Maker, degilse aninda dolar, 400 hatasi vermez)
+        # 1. LIMIT GIRIS EMRI
         client.futures_create_order(
             symbol=symbol,
             side=side,
