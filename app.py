@@ -46,7 +46,7 @@ def cancel_orders_by_trade_id(symbol, trade_id):
         c_id = f"{prefix}{trade_id}"
         try:
             binance_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": c_id})
-            print(f"EMIR IPTAL EDILDI: {c_id}", flush=True)
+            print(f"STANDART EMIR IPTAL EDILDI: {c_id}", flush=True)
         except Exception:
             pass
 
@@ -54,7 +54,7 @@ def cancel_orders_by_trade_id(symbol, trade_id):
         c_id = f"{prefix}{trade_id}"
         try:
             binance_request("DELETE", "/fapi/v1/algoOrder", {"symbol": symbol, "clientAlgoId": c_id})
-            print(f"KOSULLU EMIR IPTAL EDILDI: {c_id}", flush=True)
+            print(f"KOSULLU (SL/TP) EMIR IPTAL EDILDI: {c_id}", flush=True)
         except Exception:
             pass
 
@@ -113,7 +113,6 @@ threading.Thread(target=start_futures_user_stream, daemon=True).start()
 
 @app.route('/', methods=['GET'])
 def home():
-    # Binance API'ye yuk bindirmeden sadece sunucuyu uyanik tutar
     return "Bot Aktif ve Calisiyor!", 200
 
 @app.route('/webhook', methods=['POST'])
@@ -153,29 +152,31 @@ def webhook():
             "newClientOrderId": f"IN_{trade_id}"
         })
 
-        # 2. STOP LOSS
-        binance_request("POST", "/fapi/v1/order", {
+        # 2. YENI ALGO API UZERINDEN STOP LOSS
+        binance_request("POST", "/fapi/v1/algoOrder", {
+            "algoType": "CONDITIONAL",
             "symbol": symbol,
             "side": exit_side,
             "positionSide": pos_side,
             "type": "STOP_MARKET",
-            "stopPrice": sl_price,
+            "triggerPrice": sl_price,
             "quantity": qty,
-            "newClientOrderId": f"SL_{trade_id}"
+            "clientAlgoId": f"SL_{trade_id}"
         })
 
-        # 3. TAKE PROFIT
-        binance_request("POST", "/fapi/v1/order", {
+        # 3. YENI ALGO API UZERINDEN TAKE PROFIT
+        binance_request("POST", "/fapi/v1/algoOrder", {
+            "algoType": "CONDITIONAL",
             "symbol": symbol,
             "side": exit_side,
             "positionSide": pos_side,
             "type": "TAKE_PROFIT_MARKET",
-            "stopPrice": tp_price,
+            "triggerPrice": tp_price,
             "quantity": qty,
-            "newClientOrderId": f"TP_{trade_id}"
+            "clientAlgoId": f"TP_{trade_id}"
         })
 
-        print(f"BASARILI: {trade_id} acildi", flush=True)
+        print(f"BASARILI: {trade_id} ve SL/TP emirleri acildi", flush=True)
         return jsonify({"status": "success", "message": f"{trade_id} islemi acildi"})
 
     except Exception as e:
