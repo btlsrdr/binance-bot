@@ -46,7 +46,7 @@ def cancel_orders_by_trade_id(symbol, trade_id):
         c_id = f"{prefix}{trade_id}"
         try:
             binance_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": c_id})
-            print(f"STANDART EMIR IPTAL EDILDI: {c_id}", flush=True)
+            print(f"EMIR IPTAL EDILDI: {c_id}", flush=True)
         except Exception:
             pass
 
@@ -54,29 +54,9 @@ def cancel_orders_by_trade_id(symbol, trade_id):
         c_id = f"{prefix}{trade_id}"
         try:
             binance_request("DELETE", "/fapi/v1/algoOrder", {"symbol": symbol, "clientAlgoId": c_id})
-            print(f"KOSULLU (SL/TP) EMIR IPTAL EDILDI: {c_id}", flush=True)
+            print(f"KOSULLU EMIR IPTAL EDILDI: {c_id}", flush=True)
         except Exception:
             pass
-
-def clean_orphan_orders():
-    """Pozisyon kapandiktan sonra acikta kalan sahipsiz SL/TP emirlerini temizler."""
-    try:
-        positions = binance_request("GET", "/fapi/v2/positionRisk")
-        active_symbols = set()
-        for p in positions:
-            if float(p.get("positionAmt", 0)) != 0:
-                active_symbols.add(p["symbol"])
-
-        open_orders = binance_request("GET", "/fapi/v1/openOrders")
-        for o in open_orders:
-            sym = o["symbol"]
-            c_id = o.get("clientOrderId", "")
-            # Eger o coin'de acik pozisyon yoksa ama SL_ veya TP_ emri duruyorsa sil
-            if sym not in active_symbols and (c_id.startswith("SL_") or c_id.startswith("TP_")):
-                binance_request("DELETE", "/fapi/v1/order", {"symbol": sym, "orderId": o["orderId"]})
-                print(f"YETIM EMIR TEMIZLENDI: {sym} - {c_id}", flush=True)
-    except Exception as e:
-        print(f"TEMIZLIK KONTROL HATASI: {str(e)}", flush=True)
 
 def start_futures_user_stream():
     time.sleep(5)
@@ -86,11 +66,12 @@ def start_futures_user_stream():
             res = requests.post(f"{BASE_URL}/fapi/v1/listenKey", headers=headers, timeout=10).json()
             listen_key = res.get("listenKey")
             if not listen_key:
-                time.sleep(60)
+                print(f"LISTEN KEY BEKLENIYOR: {res}", flush=True)
+                time.sleep(120)
                 continue
 
             ws_url = "wss://fstream." + "binance" + ".com/ws/" + listen_key
-            print("WEBSOCKET BAGLANDI VE DINLIYOR...", flush=True)
+            print("WEBSOCKET BASARIYLA BAGLANDI VE DINLIYOR...", flush=True)
 
             def on_message(ws, message):
                 data = json.loads(message)
@@ -126,14 +107,13 @@ def start_futures_user_stream():
             ws = websocket.WebSocketApp(ws_url, on_message=on_message)
             ws.run_forever()
         except Exception:
-            time.sleep(30)
+            time.sleep(60)
 
 threading.Thread(target=start_futures_user_stream, daemon=True).start()
 
 @app.route('/', methods=['GET'])
 def home():
-    # UptimeRobot her ping attiginda acikta kalan yetim emirleri de kontrol edip siler
-    threading.Thread(target=clean_orphan_orders, daemon=True).start()
+    # Binance API'ye yuk bindirmeden sadece sunucuyu uyanik tutar
     return "Bot Aktif ve Calisiyor!", 200
 
 @app.route('/webhook', methods=['POST'])
@@ -173,7 +153,7 @@ def webhook():
             "newClientOrderId": f"IN_{trade_id}"
         })
 
-        # 2. BU ISLEME OZEL STOP LOSS (Sadece mevcut pozisyonu kapatir)
+        # 2. STOP LOSS
         binance_request("POST", "/fapi/v1/order", {
             "symbol": symbol,
             "side": exit_side,
@@ -181,11 +161,10 @@ def webhook():
             "type": "STOP_MARKET",
             "stopPrice": sl_price,
             "quantity": qty,
-            "closePosition": "false",
             "newClientOrderId": f"SL_{trade_id}"
         })
 
-        # 3. BU ISLEME OZEL TAKE PROFIT (Sadece mevcut pozisyonu kapatir)
+        # 3. TAKE PROFIT
         binance_request("POST", "/fapi/v1/order", {
             "symbol": symbol,
             "side": exit_side,
@@ -193,7 +172,6 @@ def webhook():
             "type": "TAKE_PROFIT_MARKET",
             "stopPrice": tp_price,
             "quantity": qty,
-            "closePosition": "false",
             "newClientOrderId": f"TP_{trade_id}"
         })
 
