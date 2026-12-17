@@ -1,6 +1,8 @@
 import os
-import time
+import json
 import threading
+import time
+import websocket
 from flask import Flask, request, jsonify
 from binance.client import Client
 from binance.enums import *
@@ -21,38 +23,48 @@ def cancel_orders_by_trade_id(symbol, trade_id):
             c_id = order.get('clientOrderId', '')
             if c_id.endswith(f"_{trade_id}"):
                 client.futures_cancel_order(symbol=symbol, orderId=order['orderId'])
-                print(f"OTOMATIK TEMIZLENDI: {c_id}", flush=True)
+                print(f"WEBSOCKET/SINYAL ILE TEMIZLENDI: {c_id}", flush=True)
     except Exception as e:
         print(f"IPTAL HATASI: {str(e)}", flush=True)
 
-def watch_and_clean_orders():
-    """Arka planda her 5 saniyede bir Binance emirlerini kontrol eder.
-    Bir islemin SL'si tetiklendiyse TP'sini, TP'si tetiklendiyse SL'sini aninda siler."""
-    symbol = "BTCUSDC"
+def start_futures_user_stream():
+    """Sifir API limiti harcayarak Binance WebSocket uzerinden emir gerceklesmelerini dinler.
+    SL veya TP gerceklestigi an esini (diger emri) saniyesinde iptal eder."""
     while True:
         try:
-            open_orders = client.futures_get_open_orders(symbol=symbol)
-            # Acik SL ve TP emirlerini trade_id'ye gore grupla
-            trade_orders = {}
-            for order in open_orders:
-                c_id = order.get('clientOrderId', '')
-                if c_id.startswith("SL_") or c_id.startswith("TP_"):
-                    t_id = c_id.split("_", 1)[1]
-                    trade_orders.setdefault(t_id, []).append(c_id)
-            
-            # Eger bir isleme ait SL ve TP'den biri tetiklenip listeden dustuyse (sadece 1 tanesi kaldiysa)
-            # ve giris emri (IN_) artik acik degilse, kalan diger emri aninda iptal et
-            open_cids = {o.get('clientOrderId', '') for o in open_orders}
-            for t_id, orders_list in trade_orders.items():
-                if len(orders_list) == 1 and f"IN_{t_id}" not in open_cids:
-                    cancel_orders_by_trade_id(symbol, t_id)
-                    
-        except Exception:
-            pass
-        time.sleep(5)
+            listen_key = client.futures_stream_get_listen_key()
+            ws_url = f"wss://https://binance.com{listen_key}"
 
-# Arka plan bekcisini baslat
-threading.Thread(target=watch_and_clean_orders, daemon=True).start()
+            def on_message(ws, message):
+                data = json.loads(message)
+                if data.get('e') == 'ORDER_TRADE_UPDATE':
+                    order_info = data.get('o', {})
+                    status = order_info.get('X')       # FILLED, CANCELED vb.
+                    c_id = order_info.get('c', '')     # SL_Short_67 veya TP_Short_67
+                    symbol = order_info.get('s', 'BTCUSDC')
+                    
+                    # Eger SL veya TP emri gerceklestiyse (FILLED), ayni islemin diger emrini aninda sil
+                    if status == 'FILLED' and (c_id.startswith("SL_") or c_id.startswith("TP_")):
+                        trade_id = c_id.split("_", 1)[1]
+                        cancel_orders_by_trade_id(symbol, trade_id)
+
+            def keep_alive():
+                while True:
+                    time.sleep(1800)  # 30 dakikada bir sadece 1 kez listenKey yenile
+                    try:
+                        client.futures_stream_keepalive(listenKey=listen_key)
+                    except Exception:
+                        break
+
+            threading.Thread(target=keep_alive, daemon=True).start()
+            ws = websocket.WebSocketApp(ws_url, on_message=on_message)
+            ws.run_forever()
+        except Exception as e:
+            print(f"WS BAGLANTI YENILENIYOR: {str(e)}", flush=True)
+            time.sleep(30)
+
+# WebSocket dinleyicisini arka planda baslat (Rate limit harcamaz)
+threading.Thread(target=start_futures_user_stream, daemon=True).start()
 
 @app.route('/', methods=['GET'])
 def home():
