@@ -12,6 +12,7 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 client = Client(API_KEY, API_SECRET)
 
 def cancel_orders_by_trade_id(symbol, trade_id):
+    """Yalnizca belirtilen trade_id'ye ait acik emirleri iptal eder, diger islemlere dokunmaz."""
     open_orders = client.futures_get_open_orders(symbol=symbol)
     for order in open_orders:
         c_id = order.get('clientOrderId', '')
@@ -19,6 +20,7 @@ def cancel_orders_by_trade_id(symbol, trade_id):
             client.futures_cancel_order(symbol=symbol, orderId=order['orderId'])
 
 def sync_and_clean_orphans(symbol="BTCUSDC"):
+    """Binance'te acik pozisyon yoksa sahipsiz kalan tum SL/TP emirlerini temizler."""
     try:
         positions = client.futures_position_information(symbol=symbol)
         has_active_pos = any(float(p['positionAmt']) != 0 for p in positions)
@@ -52,6 +54,7 @@ def webhook():
         if action == 'CANCEL_PAIR' and trade_id:
             cancel_orders_by_trade_id(symbol, trade_id)
             sync_and_clean_orphans(symbol)
+            print(f"IPTAL EDILDI: {trade_id}", flush=True)
             return jsonify({"status": "success", "message": f"{trade_id} emirleri iptal edildi"})
 
         sync_and_clean_orphans(symbol)
@@ -64,19 +67,19 @@ def webhook():
         tp_price = float(data['tp'])
         exit_side = SIDE_SELL if side == 'BUY' else SIDE_BUY
 
-        # 1. MAKER (LIMIT) GIRIS EMRI
+        # 1. LIMIT GIRIS EMRI (GTC: Fiyat uygunsa Maker, degilse aninda dolar, 400 hatasi vermez)
         client.futures_create_order(
             symbol=symbol,
             side=side,
             positionSide=pos_side,
             type=FUTURE_ORDER_TYPE_LIMIT,
-            timeInForce='GTX',
+            timeInForce='GTC',
             quantity=qty,
             price=price,
             newClientOrderId=f"IN_{trade_id}"
         )
 
-        # 2. STOP LOSS
+        # 2. BU ISLEME OZEL STOP LOSS
         client.futures_create_order(
             symbol=symbol,
             side=exit_side,
@@ -87,7 +90,7 @@ def webhook():
             newClientOrderId=f"SL_{trade_id}"
         )
 
-        # 3. TAKE PROFIT
+        # 3. BU ISLEME OZEL TAKE PROFIT
         client.futures_create_order(
             symbol=symbol,
             side=exit_side,
