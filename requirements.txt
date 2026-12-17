@@ -1,4 +1,4 @@
 flask
-python-binance
+requests
 gunicorn
 websocket-client
