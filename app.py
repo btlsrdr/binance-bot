@@ -41,12 +41,35 @@ def binance_request(method, endpoint, params=None):
         raise Exception(f"Binance API Hatasi ({r.status_code}): {data}")
     return data
 
-def cancel_orders_by_trade_id(symbol, trade_id):
-    for prefix in ["IN_", "SL_", "TP_"]:
+def has_open_position(symbol):
+    """Belirtilen paritede gercekten acik bir pozisyon olup olmadigini kontrol eder."""
+    try:
+        positions = binance_request("GET", "/fapi/v2/positionRisk", {"symbol": symbol})
+        for p in positions:
+            if float(p.get("positionAmt", 0)) != 0:
+                return True
+    except Exception as e:
+        print(f"POZISYON KONTROL HATASI: {str(e)}", flush=True)
+    return False
+
+def cancel_orders_by_trade_id(symbol, trade_id, check_position=False):
+    # Once bekleyen giris emri (IN_) varsa onu her halukarda iptal et
+    try:
+        binance_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": f"IN_{trade_id}"})
+        print(f"GIRIS EMRI IPTAL EDILDI: IN_{trade_id}", flush=True)
+    except Exception:
+        pass
+
+    # Eger iptal istegi TradingView zaman asimindan geliyorsa ve pozisyon gercekte acilmissa SL/TP'yi SILME!
+    if check_position and has_open_position(symbol):
+        print(f"POZISYON ACIK OLDUGU ICIN SL/TP KORUNDU: {trade_id}", flush=True)
+        return
+
+    for prefix in ["SL_", "TP_"]:
         c_id = f"{prefix}{trade_id}"
         try:
             binance_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": c_id})
-            print(f"STANDART EMIR IPTAL EDILDI: {c_id}", flush=True)
+            print(f"STANDART SL/TP IPTAL EDILDI: {c_id}", flush=True)
         except Exception:
             pass
 
@@ -84,7 +107,7 @@ def start_futures_user_stream():
                     symbol = order_info.get('s', 'BTCUSDC')
                     if status == 'FILLED' and (c_id.startswith("SL_") or c_id.startswith("TP_")):
                         trade_id = c_id.split("_", 1)[1]
-                        cancel_orders_by_trade_id(symbol, trade_id)
+                        cancel_orders_by_trade_id(symbol, trade_id, check_position=False)
 
                 elif event_type == 'ALGO_UPDATE':
                     order_info = data.get('o', {})
@@ -93,7 +116,7 @@ def start_futures_user_stream():
                     symbol = order_info.get('s', 'BTCUSDC')
                     if status in ['TRIGGERED', 'FILLED', 'FINISHED'] and (c_id.startswith("SL_") or c_id.startswith("TP_")):
                         trade_id = c_id.split("_", 1)[1]
-                        cancel_orders_by_trade_id(symbol, trade_id)
+                        cancel_orders_by_trade_id(symbol, trade_id, check_position=False)
 
             def keep_alive():
                 while True:
@@ -129,8 +152,9 @@ def webhook():
 
     try:
         if action == 'CANCEL_PAIR' and trade_id:
-            cancel_orders_by_trade_id(symbol, trade_id)
-            return jsonify({"status": "success", "message": f"{trade_id} emirleri iptal edildi"})
+            # TradingView'den gelen iptallerde once acik pozisyon var mi diye kontrol et
+            cancel_orders_by_trade_id(symbol, trade_id, check_position=True)
+            return jsonify({"status": "success", "message": f"{trade_id} iptal kontrolu yapildi"})
 
         side = data['side']
         pos_side = data['posSide']
