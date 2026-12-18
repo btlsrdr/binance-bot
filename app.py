@@ -12,7 +12,6 @@ BASE_URL = "https://fapi." + "binance" + ".com"
 RISK_PERCENT = 0.01
 MAX_LEVERAGE = 10.0
 MIN_NOTIONAL = 105.0
-ACTIVE_SYMBOLS = set(["BTCUSDC"])
 
 def binance_request(method, endpoint, params=None):
     if params is None:
@@ -58,39 +57,17 @@ def calculate_real_qty(entry_price, sl_price, fallback_qty):
         print(f"BAKIYE OKUMA HATASI: {str(e)}", flush=True)
     return fallback_qty
 
-def get_position_and_entry_status(symbol):
-    has_pos = False
-    has_pending_entry = False
+def cleanup_orphaned_sl_tp(symbol):
+    """Sadece pozisyon kapandiginda WebSocket tarafindan 1 kez tetiklenir."""
     try:
+        has_pos = False
         for p in binance_request("GET", "/fapi/v2/positionRisk", {"symbol": symbol}):
             if float(p.get("positionAmt", 0)) != 0:
                 has_pos = True
                 break
-        for o in binance_request("GET", "/fapi/v1/openOrders", {"symbol": symbol}):
-            if o.get("clientOrderId", "").startswith("IN_"):
-                has_pending_entry = True
-                break
-    except Exception as e:
-        print(f"DURUM KONTROL HATASI ({symbol}): {str(e)}", flush=True)
-        return True, True
-    return has_pos, has_pending_entry
+        if has_pos:
+            return
 
-def cleanup_orphaned_sl_tp(symbol):
-    has_pos, has_pending_entry = get_position_and_entry_status(symbol)
-    if has_pos or has_pending_entry:
-        return
-
-    try:
-        for o in binance_request("GET", "/fapi/v1/openOrders", {"symbol": symbol}):
-            c_id = o.get("clientOrderId", "")
-            o_type = o.get("type", "")
-            if c_id.startswith("SL_") or c_id.startswith("TP_") or "STOP" in o_type or "TAKE_PROFIT" in o_type:
-                binance_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "orderId": o.get("orderId")})
-                print(f"[TEMIZLENDI - STANDART] Sahipsiz emir silindi: {c_id}", flush=True)
-    except Exception as e:
-        print(f"STANDART TEMIZLIK HATASI ({symbol}): {str(e)}", flush=True)
-
-    try:
         open_algos = binance_request("GET", "/fapi/v1/openAlgoOrders", {"symbol": symbol})
         orders = open_algos if isinstance(open_algos, list) else open_algos.get("orders", [])
         for order in orders:
@@ -98,8 +75,15 @@ def cleanup_orphaned_sl_tp(symbol):
             if algo_id:
                 binance_request("DELETE", "/fapi/v1/algoOrder", {"symbol": symbol, "algoId": algo_id})
                 print(f"[TEMIZLENDI - ALGO] Sahipsiz emir silindi: {order.get('clientAlgoId', '')}", flush=True)
+
+        for o in binance_request("GET", "/fapi/v1/openOrders", {"symbol": symbol}):
+            c_id = o.get("clientOrderId", "")
+            o_type = o.get("type", "")
+            if c_id.startswith("SL_") or c_id.startswith("TP_") or "STOP" in o_type or "TAKE_PROFIT" in o_type:
+                binance_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "orderId": o.get("orderId")})
+                print(f"[TEMIZLENDI - STANDART] Sahipsiz emir silindi: {c_id}", flush=True)
     except Exception as e:
-        print(f"ALGO TEMIZLIK HATASI ({symbol}): {str(e)}", flush=True)
+        print(f"TEMIZLIK HATASI ({symbol}): {str(e)}", flush=True)
 
 def cancel_orders_by_trade_id(symbol, trade_id, check_position=False):
     try:
@@ -109,9 +93,12 @@ def cancel_orders_by_trade_id(symbol, trade_id, check_position=False):
         pass
 
     if check_position:
-        has_pos, _ = get_position_and_entry_status(symbol)
-        if has_pos:
-            print(f"POZISYON ACIK OLDUGU ICIN SL/TP KORUNDU: {trade_id}", flush=True)
+        try:
+            for p in binance_request("GET", "/fapi/v2/positionRisk", {"symbol": symbol}):
+                if float(p.get("positionAmt", 0)) != 0:
+                    print(f"POZISYON ACIK OLDUGU ICIN SL/TP KORUNDU: {trade_id}", flush=True)
+                    return
+        except Exception:
             return
 
     for prefix in ["SL_", "TP_"]:
@@ -121,46 +108,30 @@ def cancel_orders_by_trade_id(symbol, trade_id, check_position=False):
         try: binance_request("DELETE", "/fapi/v1/algoOrder", {"symbol": symbol, "clientAlgoId": c_id})
         except Exception: pass
 
-def background_guardian():
-    time.sleep(10)
-    print("ARKA PLAN KORUYUCU (GUARDIAN) BASLATILDI...", flush=True)
-    while True:
-        try:
-            for sym in list(ACTIVE_SYMBOLS):
-                cleanup_orphaned_sl_tp(sym)
-        except Exception as e:
-            print(f"GUARDIAN HATASI: {str(e)}", flush=True)
-        time.sleep(15)
-
 def start_futures_user_stream():
-    time.sleep(3)
+    time.sleep(5)
     while True:
         try:
             headers = {"X-MBX-APIKEY": API_KEY}
-            res = requests.post(f"{BASE_URL}/fapi/v1/listenKey", headers=headers, timeout=10).json()
-            listen_key = res.get("listenKey")
-            if not listen_key:
-                time.sleep(60)
+            r = requests.post(f"{BASE_URL}/fapi/v1/listenKey", headers=headers, timeout=10)
+            if r.status_code != 200:
+                print(f"LISTEN KEY BEKLENIYOR ({r.status_code}): {r.text}", flush=True)
+                time.sleep(180)
                 continue
 
+            listen_key = r.json().get("listenKey")
             ws_url = "wss://fstream." + "binance" + ".com/ws/" + listen_key
             print("WEBSOCKET BAGLANDI VE DINLIYOR...", flush=True)
 
             def on_message(ws, message):
                 data = json.loads(message)
                 ev = data.get('e')
-                if ev in ['ORDER_TRADE_UPDATE', 'ALGO_UPDATE']:
-                    sym = data.get('o', {}).get('s')
-                    if sym:
-                        ACTIVE_SYMBOLS.add(sym)
-                        threading.Timer(2.0, cleanup_orphaned_sl_tp, args=[sym]).start()
-                elif ev == 'ACCOUNT_UPDATE':
+                if ev == 'ACCOUNT_UPDATE':
                     for pos in data.get('a', {}).get('P', []):
                         sym = pos.get('s')
                         if float(pos.get('pa', 0)) == 0 and sym:
-                            ACTIVE_SYMBOLS.add(sym)
                             print(f"POZISYON KAPANDI ({sym}) -> TEMIZLIK BASLATILIYOR...", flush=True)
-                            threading.Timer(1.5, cleanup_orphaned_sl_tp, args=[sym]).start()
+                            threading.Timer(2.0, cleanup_orphaned_sl_tp, args=[sym]).start()
 
             def keep_alive():
                 while True:
@@ -172,10 +143,9 @@ def start_futures_user_stream():
             websocket.WebSocketApp(ws_url, on_message=on_message).run_forever()
         except Exception as e:
             print(f"WS HATA: {str(e)}", flush=True)
-            time.sleep(30)
+            time.sleep(120)
 
 threading.Thread(target=start_futures_user_stream, daemon=True).start()
-threading.Thread(target=background_guardian, daemon=True).start()
 
 @app.route('/', methods=['GET'])
 def home():
@@ -189,7 +159,6 @@ def webhook():
         return jsonify({"status": "error", "message": "Yetkisiz erisim"}), 403
 
     symbol = data.get('symbol', 'BTCUSDC')
-    ACTIVE_SYMBOLS.add(symbol)
     action = data.get('action', 'ENTRY')
     trade_id = data.get('tradeId', '')
 
