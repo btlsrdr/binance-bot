@@ -17,6 +17,11 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
 BASE_URL = "https://fapi." + "binance" + ".com"
 
+# --- RISK VE HACIM AYARLARI (Pine Script ile Birebir Ayni) ---
+RISK_PERCENT  = 0.01   # Gercek bakiyenin %1'i risk
+MAX_LEVERAGE  = 10.0   # Maksimum 10x kaldirac siniri
+MIN_NOTIONAL  = 105.0  # Binance minimum emir hacmi (USDC)
+
 def binance_request(method, endpoint, params=None):
     if params is None:
         params = {}
@@ -41,8 +46,36 @@ def binance_request(method, endpoint, params=None):
         raise Exception(f"Binance API Hatasi ({r.status_code}): {data}")
     return data
 
+def get_real_futures_balance(asset="USDC"):
+    """Binance Futures hesabindaki gercek toplam bakiyeyi okur."""
+    balances = binance_request("GET", "/fapi/v2/balance")
+    for b in balances:
+        if b.get("asset") == asset:
+            return float(b.get("balance", 0))
+    return 0.0
+
+def calculate_real_qty(entry_price, sl_price, fallback_qty):
+    """Binance gercek bakiyesine gore guvenli islem miktarini (qty) hesaplar."""
+    try:
+        real_balance = get_real_futures_balance("USDC")
+        if real_balance <= 0:
+            real_balance = get_real_futures_balance("USDT")
+            
+        stop_dist = abs(entry_price - sl_price)
+        if real_balance > 0 and stop_dist > 0 and entry_price > 0:
+            risk_amount = real_balance * RISK_PERCENT
+            raw_qty     = risk_amount / stop_dist
+            max_qty     = (real_balance * MAX_LEVERAGE) / entry_price
+            min_qty     = MIN_NOTIONAL / entry_price
+            bounded_qty = max(min(raw_qty, max_qty), min_qty)
+            final_qty   = round(bounded_qty, 3)
+            print(f"GERCEK BAKIYE: {real_balance:.2f} -> HESAPLANAN QTY: {final_qty}", flush=True)
+            return final_qty
+    except Exception as e:
+        print(f"BAKIYE OKUMA HATASI (TV miktari kullanilacak): {str(e)}", flush=True)
+    return fallback_qty
+
 def has_open_position(symbol):
-    """Belirtilen paritede gercekten acik bir pozisyon olup olmadigini kontrol eder."""
     try:
         positions = binance_request("GET", "/fapi/v2/positionRisk", {"symbol": symbol})
         for p in positions:
@@ -53,14 +86,12 @@ def has_open_position(symbol):
     return False
 
 def cancel_orders_by_trade_id(symbol, trade_id, check_position=False):
-    # Once bekleyen giris emri (IN_) varsa onu her halukarda iptal et
     try:
         binance_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": f"IN_{trade_id}"})
         print(f"GIRIS EMRI IPTAL EDILDI: IN_{trade_id}", flush=True)
     except Exception:
         pass
 
-    # Eger iptal istegi TradingView zaman asimindan geliyorsa ve pozisyon gercekte acilmissa SL/TP'yi SILME!
     if check_position and has_open_position(symbol):
         print(f"POZISYON ACIK OLDUGU ICIN SL/TP KORUNDU: {trade_id}", flush=True)
         return
@@ -152,17 +183,19 @@ def webhook():
 
     try:
         if action == 'CANCEL_PAIR' and trade_id:
-            # TradingView'den gelen iptallerde once acik pozisyon var mi diye kontrol et
             cancel_orders_by_trade_id(symbol, trade_id, check_position=True)
             return jsonify({"status": "success", "message": f"{trade_id} iptal kontrolu yapildi"})
 
         side = data['side']
         pos_side = data['posSide']
         price = float(data['price'])
-        qty = float(data['qty'])
+        tv_qty = float(data['qty'])
         sl_price = float(data['sl'])
         tp_price = float(data['tp'])
         exit_side = 'SELL' if side == 'BUY' else 'BUY'
+
+        # Binance gercek bakiyesine gore miktari otomatik hesapla
+        qty = calculate_real_qty(price, sl_price, tv_qty)
 
         # 1. LIMIT GIRIS EMRI
         binance_request("POST", "/fapi/v1/order", {
@@ -200,7 +233,7 @@ def webhook():
             "clientAlgoId": f"TP_{trade_id}"
         })
 
-        print(f"BASARILI: {trade_id} ve SL/TP emirleri acildi", flush=True)
+        print(f"BASARILI: {trade_id} ({qty} BTC) ve SL/TP emirleri acildi", flush=True)
         return jsonify({"status": "success", "message": f"{trade_id} islemi acildi"})
 
     except Exception as e:
